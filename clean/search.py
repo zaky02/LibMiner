@@ -17,7 +17,6 @@ import atexit
 from multiprocessing import Pool
 import time
 from utils import convert_hac_to_mw, convert_mw_to_hac, inchi_key
-from processing import protonate_acidic_oxygens
 import fractions
 
 
@@ -256,8 +255,11 @@ class ManualTanimoto:
             dtype = f.root.fps.dtype
             finger_params = f.root.config[1]
             n_rows = f.root.fps.shape[0]
-            popcnts = f.root.config[4]
-            
+            if len(f.root.config) > 4:
+                popcnts = f.root.config[4]
+            else:
+                popcnts = None
+
         fp_fields = [name for name in dtype.names if name not in ("fp_id", "popcnt")]
         return fp_fields, finger_params, n_rows, popcnts
     
@@ -808,10 +810,6 @@ def get_max(database_path, outpath, column="num_ID"):
     with open(Path(outpath), "w") as f:
         f.writelines(res)
 
-def post_filter(retrieved_smiles):
-    retrieved_smiles["inch_key"] = [inchi_key(protonate_acidic_oxygens(x, return_mol=False)) for x in retrieved_smiles.index.get_level_values(1)]
-    return retrieved_smiles.drop_duplicates("inch_key").drop("inch_key", axis=1)
-
 
 def main():
     db_name, molecular_database, index_file, top_k, threshold, num_workers, query_path, hac_limits, mw_range, search_type, deduplicated_database, commercially_avaliable, commercial_databases, pairwise_database,  stage,chunk_size = parse_args()
@@ -846,7 +844,6 @@ def main():
             t2 = time.perf_counter()
             log_time({"num query": len(query), "db_name": Path(deduplicated_database).stem, "elapsed": t2 - t1, "num_workers": num_workers, "num molecules above threshold": num_searched_indices})
             query_not_indb = list(set(query) - set(smiles.index.unique(0)))
-            smiles = post_filter(smiles)
             print(f"{len(query_not_indb)} queries not found in the database, they will be saved in the output with ID, SMILES, db_id and Tanimoto set to 0")
             subset_not_indb = pd.DataFrame({"query": query_not_indb, "ID": 0, "SMILES": 0, "db_id": 0, 
                                    "Tanimoto": 0}).set_index(["query", "SMILES"])

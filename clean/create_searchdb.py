@@ -208,10 +208,10 @@ def stage_create_fingerprints(output_smi: str | Path, fp_type: str, fp_param: di
     print(f"[Task {task_id}/{array_size}] Starting fingerprint generation")
     
     TMP_DIR = Path(input_seachdb)
-    TMP_DIR.mkdir(exist_ok=True)
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     
     # Count total molecules
-    processed_chunks = read_logs()
+    processed_chunks = read_logs(log_dir=TMP_DIR.parent / "search_log")
     done_files = [f.stem.split('_')[-1] for f in TMP_DIR.glob("chunk_*.h5")]
     total_mols = count_rows(output_smi)
     print(f"[Task {task_id}] Total molecules: {total_mols}")
@@ -330,8 +330,7 @@ def sort_db_file_fast(
     out_file: str | Path,
     compression_level: int = 9,
     verbose: bool = True
-    
-) -> None:
+    ) -> None:
     """
     Optimized version of FPSim2's sort_db_file for billion-molecule databases.
     
@@ -477,23 +476,23 @@ def stage_final(input_path: str | Path,
             task = file.stem.split("_")[-1]
             batch_output = out_dir / f"sorted_{task}.h5"
             sort_db_file_fast(file, batch_output, compression_level)
-            safe_append(f"{task} moved\n", task_id)
+            safe_append(f"{task} moved\n", task_id, path=Path(input_path).parent / "search_log")
             
     print(f"Fingerprint database created at {out_dir}")         
      
 
-def safe_append(message, task_id):
+def safe_append(message, task_id, path="search_log"):
     """Append a message to the results file"""
-    path = Path("search_log")
-    path.mkdir(exist_ok=True)
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
     log_file = path / f"results_{task_id}.log"
     with open(log_file, 'a') as lock:
         lock.write(message)
 
-def read_logs():
+def read_logs(log_dir="search_log"):
     """Read all log files and print results"""
     all_lines = []
-    for file in Path("search_log").glob("*.log"):
+    for file in Path(log_dir).glob("*.log"):
         with open(file) as f:
             all_lines.extend(list(line.split()[0] for line in f))
     return all_lines
