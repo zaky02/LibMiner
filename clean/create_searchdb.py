@@ -45,6 +45,21 @@ def parse_args():
     return args.output_smi, args.input_path, args.batch_size, args.fp_param, args.fp_type, args.stage, args.output_searchdb, args.compression_level, args.input_searchdb, args.chunk_num
 
 
+def get_slurm_task_info() -> tuple[int, int, int]:
+    """
+    Return (task_id, task_index, task_count) for the current SLURM array task.
+
+    task_index is the 0-based position of this task inside the array, so it also
+    works for arrays that don't start at 0 (--array=1-4) or use a step (--array=0-9:2).
+    Outside SLURM it returns (0, 0, 1), i.e. one worker doing everything.
+    """
+    task_id = int(os.environ.get('SLURM_ARRAY_TASK_ID', 0))
+    task_min = int(os.environ.get('SLURM_ARRAY_TASK_MIN', 0))
+    task_step = int(os.environ.get('SLURM_ARRAY_TASK_STEP', 1))
+    task_count = int(os.environ.get('SLURM_ARRAY_TASK_COUNT', 1))
+    return task_id, (task_id - task_min) // task_step, task_count
+
+
 def sort_function(x: str | Path) -> tuple[int, int]:
     """Sort function for sorting Parquet files."""
     parts = Path(x).stem.split('_')
@@ -203,7 +218,7 @@ def stage_create_fingerprints(output_smi: str | Path, fp_type: str, fp_param: di
     
     # Get SLURM array task ID
     task_id = int(os.environ.get('SLURM_ARRAY_TASK_ID', 0))
-    array_size = int(os.environ.get('SLURM_ARRAY_TASK_COUNT', 0))
+    array_size = int(os.environ.get('SLURM_ARRAY_TASK_COUNT', 1))
     
     print(f"[Task {task_id}/{array_size}] Starting fingerprint generation")
     
@@ -218,10 +233,13 @@ def stage_create_fingerprints(output_smi: str | Path, fp_type: str, fp_param: di
     
     # Calculate chunks
     chunks = calculate_chunks(total_mols, chunk_num, m=1)
-    # Filter out already processed chunks (by task ID and existing files)
-    chunk_list = list(filter(lambda x: f"{x[0]}" not in processed_chunks + done_files, enumerate(chunks)))
-    if array_size:
-        chunk_list = chunk_list[task_id::array_size]
+    # Split the FULL static chunk list between tasks first, and only then drop the chunks
+    # that are already done. Filtering first makes the split depend on when each task
+    # starts, so chunks can be skipped or duplicated.
+    _, task_index, task_count = get_slurm_task_info()
+    my_chunks = list(enumerate(chunks))[task_index::task_count]
+    already_done = set(processed_chunks) | set(done_files)
+    chunk_list = [c for c in my_chunks if f"{c[0]}" not in already_done]
         
     for chunk_id, chunk in chunk_list:
     
@@ -453,33 +471,52 @@ def stage_final(input_path: str | Path,
                 output_path: str | Path = "Molecular_database/search_db", 
                 sort_by_popcnt: bool = False,
                 compression_level: int = 9):
+    """Stage 4/5: Create index (or sort by popcnt) on every chunk, split over a SLURM array."""
     
-    """Stage 5: Create index on final database and sort by population count (single job)"""
-    
-    # Get SLURM array task ID
-    task_id = int(os.environ.get('SLURM_ARRAY_TASK_ID', 0))
-    array_size = int(os.environ.get('SLURM_ARRAY_TASK_COUNT', 1))
+    task_id, task_index, task_count = get_slurm_task_info()
     
     out_dir = Path(output_path)
-    out_dir.mkdir(parents=True, exist_ok=True)          
-    input_file = sorted(Path(input_path).glob("*.h5"), key=lambda x: int(x.stem.split("_")[-1]))[task_id::array_size]
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    for i, file in enumerate(input_file):  
-        # Check if final file already exists
-        print(f"Creating index on {file}...")
-        if not sort_by_popcnt:
-            create_index_on_existing_file(file)
-            print("Index created successfully!")
+    def chunk_num(p: Path) -> int:
+        return int(p.stem.split("_")[-1])
 
-        if sort_by_popcnt:
-            print(f"Sorting {file}")
-            task = file.stem.split("_")[-1]
-            batch_output = out_dir / f"sorted_{task}.h5"
-            sort_db_file_fast(file, batch_output, compression_level)
-            safe_append(f"{task} moved\n", task_id, path=Path(input_path).parent / "search_log")
-            
-    print(f"Fingerprint database created at {out_dir}")         
-     
+    # Static list of ALL chunk ids: unsorted inputs + already sorted outputs.
+    # The sort deletes the input once done, but the sorted output already exists by then,
+    # so every task sees the same list no matter when it starts.
+    all_ids = {chunk_num(p) for p in Path(input_path).glob("chunk_*.h5")}
+    if sort_by_popcnt:
+        all_ids |= {chunk_num(p) for p in out_dir.glob("sorted_*.h5")}
+    all_ids = sorted(all_ids)
+
+    my_ids = all_ids[task_index::task_count]
+    print(f"[Task {task_id}] {len(my_ids)} of {len(all_ids)} chunks assigned")
+
+    failed = []
+    for cid in my_ids:
+        file = Path(input_path) / f"chunk_{cid}.h5"
+        if not file.exists():
+            print(f"[Task {task_id}] chunk_{cid} already processed, skipping")
+            continue
+        try:
+            if not sort_by_popcnt:
+                print(f"Creating index on {file}...")
+                create_index_on_existing_file(file)
+            else:
+                print(f"Sorting {file}")
+                batch_output = out_dir / f"sorted_{cid}.h5"
+                sort_db_file_fast(file, batch_output, compression_level)
+                safe_append(f"{cid} moved\n", task_id, path=Path(input_path).parent / "search_log")
+        except Exception as e:
+            # Don't let one bad file leave the rest of this task's files unprocessed
+            print(f"[Task {task_id}] ERROR on chunk_{cid}: {e}")
+            failed.append(cid)
+
+    if failed:
+        print(f"[Task {task_id}] FAILED chunks: {failed}")
+        sys.exit(1)
+    print(f"[Task {task_id}] Done. Fingerprint database at {out_dir}")
+
 
 def safe_append(message, task_id, path="search_log"):
     """Append a message to the results file"""
