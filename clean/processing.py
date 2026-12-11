@@ -12,6 +12,7 @@ import datamol as dm
 import json
 import re
 from functools import partial
+from chembl_structure_pipeline import exclude_flag
 
 
 def parse_args():
@@ -57,20 +58,6 @@ tokenizer = re.compile(
 
 halogen = re.compile(r'Br|Cl|F|I')
 glycol = Chem.MolFromSmarts('CCOCCOCCO')
-
-rare = {
-    'He', 'Li', 'Be', 'Ne', "Si",
-    'Na', 'Mg', 'Al', 'Ar', 'K', 'Ca',
-    'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu', 'Zn',
-    'Ga', 'Ge', 'As', 'Se', 'Kr', 'Rb', 'Sr', 'Y', 'Zr',
-    'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag', 'Cd', 'In', 'Sn',
-    'Sb', 'Te', 'Xe', 'Cs', 'Ba', 'La', 'Ce', 'Pr', 'Nd',
-    'Pm', 'Sm', 'Eu', 'Gd', 'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb',
-    'Lu', 'Hf', 'Ta', 'W', 'Re', 'Os', 'Ir', 'Pt', 'Au', 'Hg',
-    'Tl', 'Pb', 'Bi', 'Po', 'At', 'Rn', 'Fr', 'Ra', 'Ac', 'Th',
-    'Pa', 'U', 'Np', 'Pu', 'Am', 'Cm', 'Bk', 'Cf', 'Es', 'Fm',
-    'Md', 'No', 'Lr', 'Rf', 'Db', 'Sg', 'Bh', 'Hs', 'Mt', 'Ds',
-    'Rg', 'Cn', 'Fl', 'Lv', 'Ts', 'Og'}
 
 
 def _amide_cn_bond_not_ring(mol, a_idx, c_idx):
@@ -287,9 +274,14 @@ def normalize_smiles(smi: str,
                 return None
             # filtrado por moleculas que contienen isotopos o metales
             # demoemento Molport y surechemble seguro que tienen isotopos
-            if checks and any(atom.GetIsotope() != 0 for atom in mol.GetAtoms()):
-                return None
-            if checks and chemical_anomalies(mol):
+            if checks:
+                if any(atom.GetIsotope() != 0 for atom in mol.GetAtoms())
+                    return None
+                if chemical_anomalies(mol):
+                    return None
+                mol = protonate_acidic_oxygens(mol)
+                 
+            if exclude_flag.exclude_flag(mol):
                 return None
             
             mol = dm.standardize_mol(
@@ -310,19 +302,11 @@ def normalize_smiles(smi: str,
                 return None
             if mol.HasSubstructMatch(unsatu):
                 return None
-            if checks:
-                mol = dm.isomers.canonical_tautomer(mol)
-                mol = protonate_acidic_oxygens(mol)
-                
+            
+            mol = dm.isomers.canonical_tautomer(mol)   
             mol = Chem.SanitizeMol(mol)
             sma = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
             
-            tokens = tokenizer.findall(sma)
-            
-            for atom in tokens:
-                if atom.strip("[]") in rare:
-                    return None
-                
             if len(halogen.findall(sma)) >= 6:
                 return None
                                   
