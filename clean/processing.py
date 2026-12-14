@@ -12,8 +12,9 @@ import datamol as dm
 import json
 import re
 from functools import partial
+from rdkit.Chem.MolStandardize import rdMolStandardize
 from chembl_structure_pipeline import exclude_flag
-
+from chembl_structure_pipeline.standardizer import normalize_mol, update_mol_valences, remove_hs_from_mol, kekulize_mol, get_parent_mol, uncharge_mol, flatten_tartrate_mol, cleanup_drawing_mol, remove_sgroups_from_mol
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Process SMILES')
@@ -135,41 +136,46 @@ def is_true_peptide(mol: Chem.Mol) -> bool:
 
     return False
 
+def inchi_key(mol):
+    inchi = Chem.MolToInchi(mol)
+    return Chem.InchiToInchiKey(inchi)[:25]
 
-def protonate_acidic_oxygens(mol, return_mol=True):
-    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
-    if mol is None:
-        return None
-    
-    rwmol = Chem.RWMol(mol)
-    
-    patterns = [
-        '[O-]-[PX4](=O)',
-        '[O-]-[SX4](=O)(=O)',
-        '[O-]-[CX3]=O',
-    ]
-    
-    target_o_idxs = set()
-    for smarts in patterns:
-        patt = Chem.MolFromSmarts(smarts)
-        for match in rwmol.GetSubstructMatches(patt):
-            target_o_idxs.add(match[0])
-    
-    if not target_o_idxs:
-        return mol
-    
-    for o_idx in target_o_idxs:
-        o_atom = rwmol.GetAtomWithIdx(o_idx)
-        o_atom.SetFormalCharge(0)
-        o_atom.SetNoImplicit(False)
-        o_atom.SetNumExplicitHs(1)
-    
-    mol = rwmol.GetMol()
-    
-    if return_mol:
-        return dm.sanitize_mol(mol)
-    
-    return Chem.MolToSmiles(dm.sanitize_mol(mol))
+METAL_LIST = rare = {
+    'He', 'Li', 'Be', 'Ne',
+    'Na', 'Mg', 'Al', 'Ar', 'K', 'Ca',
+    'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu', 'Zn',
+    'Ga', 'Ge', 'As', 'Se', 'Kr', 'Rb', 'Sr', 'Y', 'Zr',
+    'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag', 'Cd', 'In', 'Sn',
+    'Sb', 'Te', 'Xe', 'Cs', 'Ba', 'La', 'Ce', 'Pr', 'Nd',
+    'Pm', 'Sm', 'Eu', 'Gd', 'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb',
+    'Lu', 'Hf', 'Ta', 'W', 'Re', 'Os', 'Ir', 'Pt', 'Au', 'Hg',
+    'Tl', 'Pb', 'Bi', 'Po', 'At', 'Rn', 'Fr', 'Ra', 'Ac', 'Th',
+    'Pa', 'U', 'Np', 'Pu', 'Am', 'Cm', 'Bk', 'Cf', 'Es', 'Fm',
+    'Md', 'No', 'Lr', 'Rf', 'Db', 'Sg', 'Bh', 'Hs', 'Mt', 'Ds',
+    'Rg', 'Cn', 'Fl', 'Lv', 'Ts', 'Og', "Si"}
+
+def exclude_metals(mol):
+    """
+    Rules to exclude structures.
+
+    - Metallic or non metallic with more than 7 boron atoms will be excluded
+      due to problems when depicting borane compounds.
+    """
+    exclude = False
+    metallic = False
+    boron_count = 0
+
+    for atom in mol.GetAtoms():
+        a_type = atom.GetSymbol()
+        if a_type in METAL_LIST:
+            metallic = True
+        if a_type == "B":
+            boron_count += 1
+
+    if metallic or (not metallic and boron_count > 7):
+        exclude = True
+    return exclude
+
 
 # Matches 5 consecutive heavy non-carbon atoms linked together (handles branching + rings)
 HETERO_ATOMIC_NUMBERS = [
@@ -208,7 +214,16 @@ PAT_LONG_C_CHAIN = Chem.MolFromSmarts(
     "~".join(["[#6;!R;D2]"] * 15)
 )
 
-def chemical_anomalies(mol, max_hetero_ratio=3.0):
+WEIRD_CARBON = Chem.MolFromSmarts('[#6+,#6-]')
+
+def has_charged_carbon(mol):
+    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
+    if mol is None:
+        return None
+    return mol.HasSubstructMatch(WEIRD_CARBON)
+
+
+def repeats_anomalies(mol, max_hetero_ratio=3.0):
 
     # 1. Heteroatom-to-Carbon Ratio (only for molecules with > 8 heavy atoms)
     num_heavy = mol.GetNumHeavyAtoms()
@@ -245,6 +260,96 @@ def chemical_anomalies(mol, max_hetero_ratio=3.0):
     
     return False
 
+def has_radical(mol):
+    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
+    if mol is None:
+        return None
+    return any(a.GetNumRadicalElectrons() > 0 for a in mol.GetAtoms())
+
+def anomaly_checks(mol, additional_chekcs=False):
+    # filtrado por moleculas que contienen isotopos o metales
+    # demoemento Molport y surechemble seguro que tienen isotopos
+    sma = dm.to_smiles(mol)
+    if len(halogen.findall(sma)) >= 6:
+        return True
+    if is_true_peptide(mol): # skip true peptides
+        return True
+    #poli ethylene glycol
+    if mol.HasSubstructMatch(glycol):
+        return True
+    if mol.HasSubstructMatch(unsatu):
+        return True
+    
+    if additional_chekcs:
+        if any(atom.GetIsotope() != 0 for atom in mol.GetAtoms()):
+            return True
+        if repeats_anomalies(mol):
+            return True
+        if exclude_flag.exclude_flag(mol):
+            return True
+        if has_charged_carbon(mol):
+            return True
+        if has_radical(mol):
+            return True
+        
+    return False
+
+
+# Anionic O/S that are just deprotonated acids (terminal, not bonded to a cation)
+ANION_PATT = Chem.MolFromSmarts('[O-,S-;X1;!$([*-]~[*+])]')
+
+# Cationic N that carries at least one H (protonated amines, amidines, pyridinium-H, ...)
+CATION_PATT = Chem.MolFromSmarts('[N+,n+;!H0;!$([#7+]~[O-])]')
+
+
+def neutralize_protonation(mol, return_mol=True, neutralize=True):
+    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
+    if mol is None:
+        return None
+    if neutralize:
+        mol = uncharge_mol(mol)
+    rwmol = Chem.RWMol(mol)
+    anion_idxs = {m[0] for m in rwmol.GetSubstructMatches(ANION_PATT)}
+    cation_idxs = {m[0] for m in rwmol.GetSubstructMatches(CATION_PATT)}
+
+    # Compute H counts BEFORE modifying anything
+    new_hs = {i: rwmol.GetAtomWithIdx(i).GetTotalNumHs() for i in anion_idxs}
+    new_hs.update({i: rwmol.GetAtomWithIdx(i).GetTotalNumHs() - 1 for i in cation_idxs})
+
+    for idx in anion_idxs:
+        a = rwmol.GetAtomWithIdx(idx)
+        a.SetFormalCharge(0)
+        a.SetNumExplicitHs(new_hs[idx] + 1)
+        a.SetNoImplicit(True)
+
+    for idx in cation_idxs:
+        a = rwmol.GetAtomWithIdx(idx)
+        a.SetFormalCharge(0)
+        a.SetNumExplicitHs(new_hs[idx])
+        a.SetNoImplicit(True)
+
+    out = rwmol.GetMol()
+    Chem.SanitizeMol(out)
+    return out if return_mol else Chem.MolToSmiles(out)
+
+
+def standardize_mol(m):
+    md = rdMolStandardize.MetalDisconnector()
+    m = md.Disconnect(m)
+    m, _ = get_parent_mol(m, neutralize=True, check_exclusion=False)
+    m = update_mol_valences(m)
+    m = remove_sgroups_from_mol(m)
+    m = kekulize_mol(m)
+    m = remove_hs_from_mol(m)
+    m = normalize_mol(m)
+    m = flatten_tartrate_mol(m)
+    m = cleanup_drawing_mol(m)
+    m = neutralize_protonation(m, neutralize=False)
+    m = dm.fix_mol(m, largest_only=True)
+    m = dm.isomers.canonical_tautomer(m)
+    return m
+
+
 def normalize_smiles(smi: str, 
                      checks: bool = False) -> str | None:
     """Normalize SMILES by:
@@ -272,45 +377,17 @@ def normalize_smiles(smi: str,
             mol = dm.to_mol(smi, ordered=True)
             if mol is None:
                 return None
-            # filtrado por moleculas que contienen isotopos o metales
-            # demoemento Molport y surechemble seguro que tienen isotopos
-            if checks:
-                if any(atom.GetIsotope() != 0 for atom in mol.GetAtoms())
-                    return None
-                if chemical_anomalies(mol):
-                    return None
-                mol = protonate_acidic_oxygens(mol)
-                 
-            if exclude_flag.exclude_flag(mol):
-                return None
             
-            mol = dm.standardize_mol(
-            mol,
-            disconnect_metals=True,
-            normalize=True,
-            reionize=True if "+" in smi or "-" in smi else False,
-            uncharge=True if "+" in smi or "-" in smi else False,
-            stereo=False,
-            )
-            
-            mol = dm.fix_mol(mol, largest_only=True if "." in smi else False)
-            
-            if is_true_peptide(mol): # skip true peptides
+            if anomaly_checks(mol, checks):
                 return None
-            #poli ethylene glycol
-            if mol.HasSubstructMatch(glycol):
-                return None
-            if mol.HasSubstructMatch(unsatu):
-                return None
-            
-            mol = dm.isomers.canonical_tautomer(mol)   
+                
+            mol = standardize_mol(mol)
             mol = Chem.SanitizeMol(mol)
-            sma = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
             
-            if len(halogen.findall(sma)) >= 6:
-                return None
-                                  
-        return sma
+            keys = inchi_key(mol)
+            sma = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+           
+        return sma, keys
     
     except Exception:
         return None

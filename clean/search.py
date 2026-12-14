@@ -196,9 +196,9 @@ def _process_row_range(args):
     return results
 
 
-def log_time(kwargs):
+def log_time(kwargs, outpath="."):
     """Log the search time to a CSV file."""
-    log_file = Path(f"search_times/{Path(kwargs['db_name'])}.csv")
+    log_file = Path(f"{outpath}/search_times/{Path(kwargs['db_name'])}.csv")
     log_file.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, "a") as f:
         if not f.tell():
@@ -329,14 +329,8 @@ class FPSim2Query:
         results = {}
         # one ManualTanimoto per database pool lives for the full set of queries
         with ManualTanimoto(self.db_name, self.workers, chunk_size, fp_type) as engine:
-            elapsed = 0
-            t0 = time.perf_counter()
             results = engine.tanimoto_search(self.queries, threshold=threshold)
-            elapsed += time.perf_counter() - t0
-            
-            log_time({"query": len(self.queries), "db_name": Path(self.db_name).stem.split("_")[1],
-                    "search_type": "similarity", "elapsed": elapsed, "num_workers": self.workers, 
-                    "time/query": elapsed / len(self.queries) if self.queries else 0, "threshold": float(threshold)})
+        
         return results
     
     def substructure_screenout(
@@ -760,7 +754,14 @@ def process_query_by_db(db_name: str, query: str | list[str],
         search = {"similarity": partial(fp.similarity_search, threshold=threshold, chunk_size=chunk_size),
                   "substructure": fp.substructure_screenout}    
         
+        t0 = time.perf_counter()
         search_results = search[search_type]()
+        elapsed = time.perf_counter() - t0
+        
+        log_time({"query": len(query), "db_name": Path(db).stem.split("_")[1],
+                            "search_type": "similarity", "elapsed": elapsed, "num_workers": num_workers, 
+                            "time/query": elapsed / len(query) if query else 0, "threshold": float(threshold)}, outpath)
+        
         with open(out_pkl, "wb") as js:
             pk.dump(search_results, js)
             
@@ -816,8 +817,15 @@ def main():
    
     query_path = Path(query_path)
     with open(query_path) as w:
-        query = [x.strip() for x in w.readlines()]
+        smiles_list = [x.strip() for x in w.readlines()]
         
+    query = []
+    for q in dict.fromkeys(smiles_list):                       # also dedupes queries
+        if dm.to_mol(q) is None:
+            print(f"Skipping unparsable query SMILES: {q!r}")
+        else:
+            query.append(q)
+            
     outpath = Path(f"{query_path.stem}_search_results")
     outpath.mkdir(exist_ok=True)
     
@@ -832,7 +840,7 @@ def main():
             t0 = time.perf_counter()
             smiles, num_searched_indices = retrieve.run(search_results, search_type)
             t1 = time.perf_counter()
-            log_time({"num query": len(query), "db_name": Path(molecular_database).stem, "elapsed": t1 - t0, "num_workers": num_workers, "num molecules above threshold": num_searched_indices})
+            log_time({"num query": len(query), "db_name": Path(molecular_database).stem, "elapsed": t1 - t0, "num_workers": num_workers, "num molecules above threshold": num_searched_indices}, outpath)
             pd.concat(smiles).to_csv(f"{query_path.parent}/{query_path.stem}_nostereo_smiles.csv")
             if search_type == "substructure":
                 smiles = match_substructure(query, smiles, num_workers)
@@ -842,7 +850,7 @@ def main():
 
             smiles = pd.concat(retrieve_isomers.run(smiles))
             t2 = time.perf_counter()
-            log_time({"num query": len(query), "db_name": Path(deduplicated_database).stem, "elapsed": t2 - t1, "num_workers": num_workers, "num molecules above threshold": num_searched_indices})
+            log_time({"num query": len(query), "db_name": Path(deduplicated_database).stem, "elapsed": t2 - t1, "num_workers": num_workers, "num molecules above threshold": num_searched_indices}, outpath)
             query_not_indb = list(set(query) - set(smiles.index.unique(0)))
             print(f"{len(query_not_indb)} queries not found in the database, they will be saved in the output with ID, SMILES, db_id and Tanimoto set to 0")
             subset_not_indb = pd.DataFrame({"query": query_not_indb, "ID": 0, "SMILES": 0, "db_id": 0, 
