@@ -45,7 +45,7 @@ def get_dask_client():
     return client
 
 # -------------------------
-# 1️⃣ Setup RDKit tools
+# Checks
 # -------------------------
 blocker = rdBase.BlockLogs()
 
@@ -60,6 +60,10 @@ tokenizer = re.compile(
 halogen = re.compile(r'Br|Cl|F|I')
 glycol = Chem.MolFromSmarts('CCOCCOCCO')
 
+HALOGENS = {9, 17, 35, 53}
+
+def n_halogens(mol):
+    return sum(a.GetAtomicNum() in HALOGENS for a in mol.GetAtoms())
 
 def _amide_cn_bond_not_ring(mol, a_idx, c_idx):
     b = mol.GetBondBetweenAtoms(a_idx, c_idx)
@@ -136,9 +140,6 @@ def is_true_peptide(mol: Chem.Mol) -> bool:
 
     return False
 
-def inchi_key(mol):
-    inchi = Chem.MolToInchi(mol)
-    return Chem.InchiToInchiKey(inchi)[:25]
 
 METAL_LIST = rare = {
     'He', 'Li', 'Be', 'Ne',
@@ -214,13 +215,13 @@ PAT_LONG_C_CHAIN = Chem.MolFromSmarts(
     "~".join(["[#6;!R;D2]"] * 15)
 )
 
-WEIRD_CARBON = Chem.MolFromSmarts('[#6+,#6-]')
+CHARGED_CARBON = Chem.MolFromSmarts('[#6+,#6-]')
 
 def has_charged_carbon(mol):
     mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
     if mol is None:
         return None
-    return mol.HasSubstructMatch(WEIRD_CARBON)
+    return mol.HasSubstructMatch(CHARGED_CARBON)
 
 
 def repeats_anomalies(mol, max_hetero_ratio=3.0):
@@ -266,35 +267,51 @@ def has_radical(mol):
         return None
     return any(a.GetNumRadicalElectrons() > 0 for a in mol.GetAtoms())
 
-def anomaly_checks(mol, additional_chekcs=False):
-    # filtrado por moleculas que contienen isotopos o metales
-    # demoemento Molport y surechemble seguro que tienen isotopos
-    sma = dm.to_smiles(mol)
-    if len(halogen.findall(sma)) >= 6:
+
+UNIT_5P = Chem.MolFromSmarts('[n]-[C;R]1-[O;R]-[C;R](-[CH2]-[O]-[P])-[C;R](-[O])-[C;R]1')
+UNIT_3P = Chem.MolFromSmarts('[n]-[C;R]1-[O;R]-[C;R](-[CH2]-[O])-[C;R](-[O]-[P])-[C;R]1')
+
+def count_units(m):
+    m = Chem.MolFromSmiles(m) if isinstance(m, str) else m
+    return len({x[1] for p in (UNIT_5P, UNIT_3P) for x in m.GetSubstructMatches(p)})
+
+def is_oligonucleotide(mol, num=3):
+    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
+    if mol is None:
+        return None
+    # unique by C1' atom (index 1 of the pattern) so overlapping matches aren't double counted
+    if count_units(mol) >=num:
         return True
-    if is_true_peptide(mol): # skip true peptides
-        return True
-    #poli ethylene glycol
-    if mol.HasSubstructMatch(glycol):
-        return True
-    if mol.HasSubstructMatch(unsatu):
-        return True
-    
-    if additional_chekcs:
-        if any(atom.GetIsotope() != 0 for atom in mol.GetAtoms()):
-            return True
-        if repeats_anomalies(mol):
-            return True
-        if exclude_flag.exclude_flag(mol):
-            return True
-        if has_charged_carbon(mol):
-            return True
-        if has_radical(mol):
-            return True
-        
     return False
 
+def has_isotope(mol):
+    return any(a.GetIsotope() != 0 for a in mol.GetAtoms())
 
+
+CHECKS = [
+    ('halogens', lambda m: n_halogens(m) >= 6, True),
+    ('glycol', lambda m: m.HasSubstructMatch(glycol), True),
+    ('unsaturated', lambda m: m.HasSubstructMatch(unsatu), True),
+    ('oligonucleotide', is_oligonucleotide, True),
+    ('peptide', is_true_peptide, True),
+    ('isotope', has_isotope, False),
+    ('charged_carbon', has_charged_carbon, False),
+    ('radical', has_radical, False),
+    ('repeats', repeats_anomalies, False),
+    ('metals', exclude_metals, False),
+]
+
+
+def anomaly_checks(mol, additional_checks=False, skip=()):
+    """Name of the first check that fires, or None."""
+    for name, fn, always in CHECKS:
+        if name in skip or not (always or additional_checks):
+            continue
+        return fn(mol)
+
+# -------------------------
+# Transforms
+# -------------------------
 # Anionic O/S that are just deprotonated acids (terminal, not bonded to a cation)
 ANION_PATT = Chem.MolFromSmarts('[O-,S-;X1;!$([*-]~[*+])]')
 
@@ -332,6 +349,10 @@ def neutralize_protonation(mol, return_mol=True, neutralize=True):
     Chem.SanitizeMol(out)
     return out if return_mol else Chem.MolToSmiles(out)
 
+
+def inchi_key(mol):
+    inchi = Chem.MolToInchi(mol)
+    return Chem.InchiToInchiKey(inchi)[:25]
 
 def standardize_mol(m):
     md = rdMolStandardize.MetalDisconnector()
