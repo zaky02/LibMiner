@@ -319,27 +319,26 @@ ANION_PATT = Chem.MolFromSmarts('[O-,S-;X1;!$([*-]~[*+])]')
 CATION_PATT = Chem.MolFromSmarts('[N+,n+;!H0;!$([#7+]~[O-])]')
 
 
-def neutralize_protonation(mol, return_mol=True, neutralize=True):
+def neutralize_protonation(mol, return_mol=True, remove_H=False, neutralize_amines=False):
     mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
     if mol is None:
         return None
-    if neutralize:
-        mol = uncharge_mol(mol)
+    if remove_H:
+        mol = remove_hs_from_mol(mol)  # explicit [H] atoms would otherwise differ between forms
     rwmol = Chem.RWMol(mol)
+
     anion_idxs = {m[0] for m in rwmol.GetSubstructMatches(ANION_PATT)}
-    cation_idxs = {m[0] for m in rwmol.GetSubstructMatches(CATION_PATT)}
+    cation_idxs = (
+        {m[0] for m in rwmol.GetSubstructMatches(CATION_PATT)}
+        if neutralize_amines
+        else set()
+    )
 
     # Compute H counts BEFORE modifying anything
-    new_hs = {i: rwmol.GetAtomWithIdx(i).GetTotalNumHs() for i in anion_idxs}
+    new_hs = {i: rwmol.GetAtomWithIdx(i).GetTotalNumHs() + 1 for i in anion_idxs}
     new_hs.update({i: rwmol.GetAtomWithIdx(i).GetTotalNumHs() - 1 for i in cation_idxs})
 
-    for idx in anion_idxs:
-        a = rwmol.GetAtomWithIdx(idx)
-        a.SetFormalCharge(0)
-        a.SetNumExplicitHs(new_hs[idx] + 1)
-        a.SetNoImplicit(True)
-
-    for idx in cation_idxs:
+    for idx in anion_idxs | cation_idxs:
         a = rwmol.GetAtomWithIdx(idx)
         a.SetFormalCharge(0)
         a.SetNumExplicitHs(new_hs[idx])
@@ -365,7 +364,7 @@ def standardize_mol(m):
     m = normalize_mol(m)
     m = flatten_tartrate_mol(m)
     m = cleanup_drawing_mol(m)
-    m = neutralize_protonation(m, neutralize=False)
+    m = neutralize_protonation(m, neutralize_amines=True)
     m = dm.fix_mol(m, largest_only=True)
     m = dm.isomers.canonical_tautomer(m)
     return m
