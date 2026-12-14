@@ -214,9 +214,3 @@ def encode_fps_batch(
         out[f] = chunks[:, i]
 
     return out
-
-
-def inchi_key(smiles):
-    mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else smiles
-    inchi = Chem.MolToInchi(mol)
-    return Chem.InchiToInchiKey(inchi)
