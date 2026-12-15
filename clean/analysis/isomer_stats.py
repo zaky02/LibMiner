@@ -10,7 +10,7 @@ from itertools import combinations
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Deduplicate SMILES')
+    parser = argparse.ArgumentParser(description='Count the duplicated SMILES if we remove the stereo information')
     parser.add_argument('-bs', '--blocksize', type=str, help='Block size for dask dataframe. The safest is the default 64MB',  required=False, default='64MB')
     parser.add_argument('-dp','--database_path', type=str, help='The folder path for the database', required=False,
                         default='Molecular_database')
@@ -36,7 +36,6 @@ def get_dask_client():
         client = Client(LocalCluster())
     
     return client
-
 
 
 def compute_internal_duplication(

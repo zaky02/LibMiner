@@ -326,7 +326,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=(
             "Stable pairwise overlap computation for billions of molecules. "
-            "Uses GNU sort -u + single-pass k-way merge instead of Dask merge."
+            "Count the number of duplicates based on INChKey"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""

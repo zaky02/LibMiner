@@ -51,14 +51,13 @@ blocker = rdBase.BlockLogs()
 
 PEPTIDE_SMARTS = "[NX3:1][CX3:2](=[OX1:20])[CX4:4][NX3:5][CX3:6](=[OX1:60])[CX4:7][NX3:8][CX3:9](=[OX1:90])[CX4:10]" # dipeptide motif
 Q = Chem.MolFromSmarts(PEPTIDE_SMARTS)
-unsatu = Chem.MolFromSmarts('[CD2;R0]=[CD2;R0][CD2;R0]=[CD2;R0][CD2;R0]=[CD2;R0][CD2;R0]=[CD2;R0]')
+UNSATU = Chem.MolFromSmarts('[CD2;R0]=[CD2;R0][CD2;R0]=[CD2;R0][CD2;R0]=[CD2;R0][CD2;R0]=[CD2;R0]')
 
 tokenizer = re.compile(
         r'(\[[^\]]+\]|Br?|Cl?|N|O|S|P|F|I|B|C|b|c|n|o|s|p|\(|\)|\.|\=|\#|\-|\+|\\\\|\/|\:|\~|\@|\?|>>?|\*|\$|\%[0-9]{2}|[0-9])'
     )
 
-halogen = re.compile(r'Br|Cl|F|I')
-glycol = Chem.MolFromSmarts('CCOCCOCCO')
+GLYCOL = Chem.MolFromSmarts('CCOCCOCCO')
 
 HALOGENS = {9, 17, 35, 53}
 
@@ -290,8 +289,8 @@ def has_isotope(mol):
 
 CHECKS = [
     ('halogens', lambda m: n_halogens(m) >= 6, True),
-    ('glycol', lambda m: m.HasSubstructMatch(glycol), True),
-    ('unsaturated', lambda m: m.HasSubstructMatch(unsatu), True),
+    ('glycol', lambda m: m.HasSubstructMatch(GLYCOL), True),
+    ('unsaturated', lambda m: m.HasSubstructMatch(UNSATU), True),
     ('oligonucleotide', is_oligonucleotide, True),
     ('peptide', is_true_peptide, True),
     ('isotope', has_isotope, False),
@@ -307,8 +306,9 @@ def anomaly_checks(mol, additional_checks=False, skip=()):
     for name, fn, always in CHECKS:
         if name in skip or not (always or additional_checks):
             continue
-        return fn(mol)
-
+        if fn(mol):
+            return True
+    return False
 # -------------------------
 # Transforms
 # -------------------------
@@ -390,19 +390,19 @@ def normalize_smiles(smi: str,
         Normalized canonical SMILES or None if invalid
     """ 
     if not smi:
-        return None
+        return None, None
     
     try:
         with dm.without_rdkit_log():
             mol = dm.to_mol(smi, ordered=True)
             if mol is None:
-                return None
+                return None, None
             
             if anomaly_checks(mol, checks):
-                return None
+                return None, None
                 
             mol = standardize_mol(mol)
-            mol = Chem.SanitizeMol(mol)
+            Chem.SanitizeMol(mol)
             
             keys = inchi_key(mol)
             sma = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
@@ -410,7 +410,7 @@ def normalize_smiles(smi: str,
         return sma, keys
     
     except Exception:
-        return None
+        return None, None
 
 def remove_isomers(smi: str) -> str | None:
     mol = Chem.MolFromSmiles(smi)
@@ -523,6 +523,7 @@ def write_db_by_hac(db_id: str, pattern: list[str], output_folder: Path,
     "db_id": "string",
     "HAC": "int64",
     "nostereo_SMILES": "string",
+    "inchi_key": "string"
     }
     
     group_id = db_id
@@ -541,7 +542,13 @@ def write_db_by_hac(db_id: str, pattern: list[str], output_folder: Path,
 
     # Normalize SMILES
     normalize = partial(normalize_smiles, checks=(group_id not in commercial))
-    ddf["SMILES"] = ddf.map_partitions(lambda df: df["SMILES"].map(normalize), meta=("SMILES", str))
+    
+    def _apply_norm(df):
+        res = df["SMILES"].map(normalize)
+        smi_list, key_list = zip(*res) if len(res) > 0 else ([], [])
+        return df.assign(SMILES=list(smi_list), inch_key=list(key_list))
+    
+    ddf = ddf.map_partitions(_apply_norm, meta=meta)
     ddf = ddf.dropna(subset=["SMILES"])
     ddf["db_id"] = group_id
 
@@ -556,6 +563,8 @@ def write_db_by_hac(db_id: str, pattern: list[str], output_folder: Path,
         write_index=False,
         partition_on=["HAC"],
         engine="pyarrow", # it seems to be faster apparently
+        compression="zstd",
+        compression_level=6,
     )
 
     del ddf
