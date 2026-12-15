@@ -8,7 +8,6 @@ from rdkit import Chem
 from rdkit import rdBase
 from dask.distributed import Client, performance_report, LocalCluster
 import pyarrow.parquet as pq
-import datamol as dm
 import json
 import re
 from functools import partial
@@ -217,9 +216,6 @@ PAT_LONG_C_CHAIN = Chem.MolFromSmarts(
 CHARGED_CARBON = Chem.MolFromSmarts('[#6+,#6-]')
 
 def has_charged_carbon(mol):
-    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
-    if mol is None:
-        return None
     return mol.HasSubstructMatch(CHARGED_CARBON)
 
 
@@ -261,23 +257,16 @@ def repeats_anomalies(mol, max_hetero_ratio=3.0):
     return False
 
 def has_radical(mol):
-    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
-    if mol is None:
-        return None
     return any(a.GetNumRadicalElectrons() > 0 for a in mol.GetAtoms())
 
 
 UNIT_5P = Chem.MolFromSmarts('[n]-[C;R]1-[O;R]-[C;R](-[CH2]-[O]-[P])-[C;R](-[O])-[C;R]1')
 UNIT_3P = Chem.MolFromSmarts('[n]-[C;R]1-[O;R]-[C;R](-[CH2]-[O])-[C;R](-[O]-[P])-[C;R]1')
 
-def count_units(m):
-    m = Chem.MolFromSmiles(m) if isinstance(m, str) else m
-    return len({x[1] for p in (UNIT_5P, UNIT_3P) for x in m.GetSubstructMatches(p)})
+def count_units(mol):
+    return len({x[1] for p in (UNIT_5P, UNIT_3P) for x in mol.GetSubstructMatches(p)})
 
 def is_oligonucleotide(mol, num=3):
-    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
-    if mol is None:
-        return None
     # unique by C1' atom (index 1 of the pattern) so overlapping matches aren't double counted
     if count_units(mol) >=num:
         return True
@@ -291,13 +280,13 @@ CHECKS = [
     ('halogens', lambda m: n_halogens(m) >= 6, True),
     ('glycol', lambda m: m.HasSubstructMatch(GLYCOL), True),
     ('unsaturated', lambda m: m.HasSubstructMatch(UNSATU), True),
-    ('oligonucleotide', is_oligonucleotide, True),
-    ('peptide', is_true_peptide, True),
     ('isotope', has_isotope, False),
     ('charged_carbon', has_charged_carbon, False),
     ('radical', has_radical, False),
     ('repeats', repeats_anomalies, False),
     ('metals', exclude_metals, False),
+    ('oligonucleotide', is_oligonucleotide, True),
+    ('peptide', is_true_peptide, True)
 ]
 
 
@@ -318,9 +307,7 @@ ANION_PATT = Chem.MolFromSmarts('[O-,S-;X1;!$([*-]~[*+])]')
 # Cationic N that carries at least one H (protonated amines, amidines, pyridinium-H, ...)
 CATION_PATT = Chem.MolFromSmarts('[N+,n+;!H0;!$([#7+]~[O-])]')
 
-
 def neutralize_protonation(mol, return_mol=True, remove_H=False, neutralize_amines=False):
-    mol = Chem.MolFromSmiles(mol) if isinstance(mol, str) else mol
     if mol is None:
         return None
     if remove_H:
@@ -348,84 +335,47 @@ def neutralize_protonation(mol, return_mol=True, remove_H=False, neutralize_amin
     Chem.SanitizeMol(out)
     return out if return_mol else Chem.MolToSmiles(out)
 
-
-def inchi_key(mol):
-    inchi = Chem.MolToInchi(mol)
-    return Chem.InchiToInchiKey(inchi)[:25]
+# Module-level singletons (created once per Dask worker)
+METAL_DISCONNECTOR = rdMolStandardize.MetalDisconnector()
+TAUTOMER_ENUMERATOR = rdMolStandardize.TautomerEnumerator()
+LARGEST_FRAGMENT = rdMolStandardize.LargestFragmentChooser()
 
 def standardize_mol(m):
-    md = rdMolStandardize.MetalDisconnector()
-    m = md.Disconnect(m)
+    m = METAL_DISCONNECTOR.Disconnect(m)
     m, _ = get_parent_mol(m, neutralize=True, check_exclusion=False)
     m = update_mol_valences(m)
     m = remove_sgroups_from_mol(m)
     m = kekulize_mol(m)
-    m = remove_hs_from_mol(m)
     m = normalize_mol(m)
     m = flatten_tartrate_mol(m)
     m = cleanup_drawing_mol(m)
     m = neutralize_protonation(m, neutralize_amines=True)
-    m = dm.fix_mol(m, largest_only=True)
-    m = dm.isomers.canonical_tautomer(m)
+    m = LARGEST_FRAGMENT.choose(m)
+    m = TAUTOMER_ENUMERATOR.Canonicalize(m)
     return m
 
 
-def normalize_smiles(smi: str, 
-                     checks: bool = False) -> str | None:
-    """Normalize SMILES by:
-    - Converting to canonical isomeric SMILES
-    - Removing salts (keeping largest fragment)
-    - Neutralizing charges
-    
-    Parameters
-    ----------
-    smi : str
-        Input SMILES string
-    checks : bool
-        If True, perform additional chemistry checks
-        
-    Returns
-    ------- 
-    str | None
-        Normalized canonical SMILES or None if invalid
-    """ 
-    if not smi:
-        return None, None
-    
+def normalize_smiles(smi: str, checks: bool = False):
+    if not smi or not isinstance(smi, str):
+        return None, None, None, 0
     try:
-        with dm.without_rdkit_log():
-            mol = Chem.MolFromSmiles(smi)
-            if mol is None:
-                return None, None
-            
-            if anomaly_checks(mol, checks):
-                return None, None
-                
-            mol = standardize_mol(mol)
-            Chem.SanitizeMol(mol)
-            
-            keys = inchi_key(mol)
-            sma = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-           
-        return sma, keys
-    
+        # Avoid dm.to_mol overhead; Chem.MolFromSmiles is faster in tight loops
+        mol = Chem.MolFromSmiles(smi)
+        if mol is None or anomaly_checks(mol, checks):
+            return None, None, None, 0
+
+        mol = standardize_mol(mol)
+        Chem.SanitizeMol(mol)
+
+        # Extract ALL outputs while `mol` is already in memory
+        sma = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+        nostereo = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=False)
+        keys = Chem.MolToInchiKey(mol)[:25]
+        hac = mol.GetNumHeavyAtoms()
+
+        return sma, nostereo, keys, hac
     except Exception:
-        return None, None
-
-def remove_isomers(smi: str) -> str | None:
-    mol = Chem.MolFromSmiles(smi)
-    return dm.to_smiles(mol, canonical=True, isomeric=False) if mol else None
-
-def get_hac(smi: str) -> int:
-    """Calculate Heavy Atom Count (HAC) from SMILES
-    
-    Parameters
-    ----------
-    smi : str
-        SMILES string
-    """
-    mol = Chem.MolFromSmiles(smi)
-    return mol.GetNumHeavyAtoms() if mol else 0
+        return None, None, None, 0
 
 
 def split_csv_groups_by_size(
@@ -490,45 +440,56 @@ def split_csv_groups_by_size(
     return new_mapping
 
 
+def _process_partition(df: pd.DataFrame, group_id: str, run_checks: bool) -> pd.DataFrame:
+    # Ensure RDKit C++ warnings stay silenced on every Dask worker process
+    rdBase.DisableLog("rdApp.*")
+
+    out_ids = []
+    out_smi = []
+    out_nostereo = []
+    out_inchi = []
+    out_hac = []
+
+    norm_fn = normalize_smiles
+
+    for row_id, raw_smi in zip(df["ID"], df["SMILES"]):
+        if not raw_smi or pd.isna(raw_smi):
+            continue
+        sma, nostereo, key, hac = norm_fn(raw_smi, checks=run_checks)
+        if sma is not None and nostereo is not None:
+            out_ids.append(row_id)
+            out_smi.append(sma)
+            out_nostereo.append(nostereo)
+            out_inchi.append(key)
+            out_hac.append(hac)
+
+    n = len(out_ids)
+    return pd.DataFrame({
+        "ID": pd.Series(out_ids, dtype="string"),
+        "SMILES": pd.Series(out_smi, dtype="string"),
+        "db_id": pd.Series([group_id] * n, dtype="string"),
+        "HAC": np.array(out_hac, dtype=np.int64),
+        "nostereo_SMILES": pd.Series(out_nostereo, dtype="string"),
+        "inch_key": pd.Series(out_inchi, dtype="string"),
+    })
+
 def write_db_by_hac(db_id: str, pattern: list[str], output_folder: Path, 
                     blocksize="64MB", use_cols: tuple[str] = ("ID", "SMILES"),
                     commercial=("001", "002", "003", "006", "011", "014")) -> None:
     """
     Normalize SMILES, deduplicate locally,
     split by HAC, and write to HAC-specific Parquet folders.
-    
-    parameters
-    ---------
-    db_id : str
-        Database ID
-    pattern : str
-        Input file pattern
-    output_folder : Path
-        Output folder
-    blocksize : str, optional 
-        Dask block size
-    use_cols : tuple[str], optional
-        Columns to read from input files
-    commercial : tuple[str], optional
-        Database IDs to treat as commercial
-        
-    Returns
-    -------
-    None
-    
     """
     meta = {
-    "ID": "string",
-    "SMILES": "string",
-    "db_id": "string",
-    "HAC": "int64",
-    "nostereo_SMILES": "string",
-    "inch_key": "string"
+        "ID": "string",
+        "SMILES": "string",
+        "db_id": "string",
+        "HAC": "int64",
+        "nostereo_SMILES": "string",
+        "inch_key": "string"
     }
     
-    group_id = db_id
-    if len(db_id.split("_")) > 1:
-        group_id = db_id.split("_")[0]
+    group_id = db_id.split("_")[0] if "_" in db_id else db_id
         
     if Path(pattern[0]).suffix == ".csv":
         ddf = dd.read_csv(pattern, blocksize=blocksize, usecols=list(use_cols))
@@ -537,34 +498,24 @@ def write_db_by_hac(db_id: str, pattern: list[str], output_folder: Path,
     else:
         print(f"⚠️ Skipping unsupported file type: {pattern}")
         raise NotImplementedError("File not supported")
-        
-    ddf = ddf.dropna(subset=["SMILES"])
 
-    # Normalize SMILES
-    normalize = partial(normalize_smiles, checks=(group_id not in commercial))
-    
-    def _apply_norm(df):
-        res = df["SMILES"].map(normalize)
-        smi_list, key_list = zip(*res) if len(res) > 0 else ([], [])
-        return df.assign(SMILES=list(smi_list), inch_key=list(key_list))
-    
-    ddf = ddf.map_partitions(_apply_norm, meta=meta)
-    ddf = ddf.dropna(subset=["SMILES"])
-    ddf["db_id"] = group_id
+    # Single pass over each partition: filters invalid/anomalous SMILES,
+    # extracts SMILES, nostereo_SMILES, InChIKey, and HAC all at once
+    ddf = ddf.map_partitions(
+        _process_partition,
+        group_id=group_id,
+        run_checks=(group_id not in commercial),
+        meta=meta
+    )
 
-    ddf["nostereo_SMILES"] = ddf.map_partitions(lambda df: df["SMILES"].map(remove_isomers), meta=("nostereo_SMILES", str))
-    ddf = ddf.dropna(subset=["nostereo_SMILES"])
-    # HAC calculation
-    ddf["HAC"] = ddf.map_partitions(lambda df: df["nostereo_SMILES"].map(get_hac), meta=("HAC", int))
-    ddf = ddf.astype(meta)
     # Write all partitions in parallel, grouped by HAC
     ddf.to_parquet(
-        output_folder/db_id,
+        output_folder / db_id,
         write_index=False,
         partition_on=["HAC"],
-        engine="pyarrow", # it seems to be faster apparently
+        engine="pyarrow",
         compression="zstd",
-        compression_level=6,
+        compression_level=3,  # faster write throughput than 6 with similar compression
         use_dictionary=["db_id"]
     )
 
