@@ -17,7 +17,8 @@ from chembl_structure_pipeline.standardizer import (
     update_mol_valences,
     remove_hs_from_mol,
     kekulize_mol,
-    get_parent_mol,
+    uncharge_mol,
+    get_fragment_parent_mol,
     flatten_tartrate_mol,
     cleanup_drawing_mol,
     remove_sgroups_from_mol,
@@ -273,13 +274,21 @@ def neutralize_protonation(mol, return_mol=True, remove_H=False, neutralize_amin
 
 
 METAL_DISCONNECTOR = rdMolStandardize.MetalDisconnector()
-TAUTOMER_ENUMERATOR = rdMolStandardize.TautomerEnumerator()
+TAUTOMER_PARAMS = rdMolStandardize.CleanupParameters()
+TAUTOMER_PARAMS.maxTautomers = 500
+TAUTOMER_PARAMS.maxTransforms = 500
+TAUTOMER_ENUMERATOR = rdMolStandardize.TautomerEnumerator(TAUTOMER_PARAMS)
 LARGEST_FRAGMENT = rdMolStandardize.LargestFragmentChooser()
 
 
 def standardize_mol(m):
     m = METAL_DISCONNECTOR.Disconnect(m)
-    m, _ = get_parent_mol(m, neutralize=True, check_exclusion=False)
+    if len(Chem.GetMolFrags(m)) > 1:
+        m, _ = get_fragment_parent_mol(m, neutralize=True, check_exclusion=False)
+        m = LARGEST_FRAGMENT.choose(m)
+    else:
+        m = uncharge_mol(m)
+    m = remove_hs_from_mol(m)
     m = update_mol_valences(m)
     m = remove_sgroups_from_mol(m)
     m = kekulize_mol(m)
@@ -287,7 +296,6 @@ def standardize_mol(m):
     m = flatten_tartrate_mol(m)
     m = cleanup_drawing_mol(m)
     m = neutralize_protonation(m, neutralize_amines=True)
-    m = LARGEST_FRAGMENT.choose(m)
     m = TAUTOMER_ENUMERATOR.Canonicalize(m)
     return m
 
