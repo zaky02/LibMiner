@@ -548,6 +548,7 @@ def main():
     elif stage == 'fingerprint':
         stage_create_fingerprints(output_smi, fp_type, fp_param, chunk_num, input_searchdb)
     elif stage == 'sort' or stage == 'index':
+        # The sorting is not necessary now. Stop at the create_fingerprint state
         stage_final(input_searchdb, output_searchdb, sort_by_popcnt=(stage == 'sort'), compression_level=compression_level)
     else:
         print(f"Unknown stage: {stage}")

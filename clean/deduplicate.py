@@ -3,12 +3,13 @@ It is used 2 times during the creation of the database -> the first time is on t
 You can use the default options
 
 For the second time you have to change the following options:
-- --use_cols nostereo_SMILES db_id
+- --use_cols nostereo_SMILES
 - --drop_cols nostereo_SMILES
 - --assign_ids (to set it to true)
-- --meta '{"nostereo_SMILES": "string", "db_id": "string", "num_ID": "int64"}'
+- --meta '{"nostereo_SMILES": "string", "num_ID": "int64"}'
 - --input_path to the output_path of the first deduplication, if default would be 'Molecular_database/deduplicate_canonical'
 - --output_path to a different folder, for example 'Molecular_database/deduplicate_nostereo'
+- --drop_dedup_col (to not drop the no_stereo_column)
 
 """
 from pathlib import Path
@@ -19,7 +20,6 @@ import numpy as np
 import dask.dataframe as dd
 from dask.distributed import Client, performance_report, LocalCluster
 import pandas as pd
-import gc
 import json
 from itertools import pairwise
 import shutil
@@ -37,14 +37,17 @@ def parse_args():
                         help='The number of rows for each partition and file', 
                         required=False, default=10_000_000)
     parser.add_argument("-c", "--use_cols", nargs="+", help="Columns to read", required=False, 
-                        default=["ID", "SMILES", "db_id", "nostereo_SMILES"])
+                        default=["ID", "SMILES", "db_id", "nostereo_SMILES", "inch_key"])
     parser.add_argument("-d", "--drop_cols", type=str, help="Column to drop the duplicate", required=False, 
-                        default='SMILES')
+                        default='inch_key')
     parser.add_argument('-a','--assign_ids', action='store_true', help='Whether to assign unique numerical IDs', required=False)
     parser.add_argument('-m','--meta', type=json.loads, 
                         help='Metadata dictionary for dask dataframe from a json string', required=False, 
-                        default={"ID": "string", "SMILES": "string", "db_id": "string", 
-                                 "nostereo_SMILES": "string"})
+                        default={"ID": "string", "SMILES": "string", "db_id": "uint8",
+                                 "nostereo_SMILES": "string", "inch_key": "string"})
+    parser.add_argument("-ddc", "--drop_dedup_col", action="store_false", 
+                        help="Keep the deduplication column in the output instead of dropping it (default: drop or True)",
+    )
     args = parser.parse_args()
     return args.blocksize, args.output_path, args.repartition_size, args.use_cols, args.input_path, args.drop_cols, args.assign_ids, args.meta
 
@@ -90,72 +93,18 @@ def make_name_function(hac: int):
     return name_function
 
 
-def deduplicator_previous(hac_folders: Path | str, 
-                 out_path: Path | str, 
-                 block_size: str = "64MB", 
-                 repartition_size: str = 10_000_000,
-                 use_cols: tuple[str] = ("ID", "SMILES", "db_id", "nostereo_SMILES"), 
-                 current_offset: int = 0, 
-                 drop: str="SMILES",
-                 if_assign_ids: bool=False,
-                 meta: dict = {"ID": "string", "SMILES": "string", 
-                               "db_id": "string", "nostereo_SMILES": "string"}) -> int:
-    
-    """
-    Deduplicate, assign unique numerical IDs and write to HAC-specific Parquet folders.
-    """
-    
-    out_path = Path(out_path)
-    hac_folders = Path(hac_folders)
-    hac = hac_folders.name.split("_")[-1]
-    
-    # read parquet files from a HAC  
-    ddf_merged = dd.read_parquet(f"{hac_folders}/*.parquet", blocksize=block_size, 
-                                columns=list(use_cols))
-    
-    # Deduplicate across all sources using normalized SMILES
-    ddf_merged = ddf_merged.drop_duplicates(subset=drop)
-
-    # Compute number of rows per partition (fast metadata op)
-    partition_lengths = ddf_merged.map_partitions(len).compute()
-    count = int(sum(partition_lengths))
-    if count == 0:
-        return count
-    
-    partition_offsets = np.insert(np.cumsum(partition_lengths[:-1]), 0, 0)
-    # Assign unique IDs within Dask graph (no Python loop)
-    if if_assign_ids:
-        ddf_merged = assign_ids(ddf_merged, partition_offsets, current_offset, meta)
-    
-    n = max(1, int(count / repartition_size))
-    # Aim for ≤15M rows per partition because this is for each HAC
-    ddf_merged = ddf_merged.repartition(npartitions=n) # use num partitions instead of MB because it will cause memory problems apparently
-    # -------------------------
-    # 4️⃣ Write the database
-    # -------------------------
-    ddf_merged.to_parquet(
-        out_path / f"HAC_{hac}",
-        write_index=False,
-        compute=True,
-        engine="pyarrow",
-        name_function=make_name_function(hac=int(hac))     
-    )
-    
-    del ddf_merged
-    
-    return count
-
 def deduplicator(
             hac_folders: Path | str, 
             out_path: Path | str, 
             block_size: str = "64MB", 
             repartition_size: str = 10_000_000,
-            use_cols: tuple[str] = ("ID", "SMILES", "db_id", "nostereo_SMILES"), 
+            use_cols: tuple[str] = ("ID", "SMILES", "db_id", "nostereo_SMILES", "inch_key"), 
             current_offset: int = 0, 
-            drop: str="SMILES",
+            drop: str="inch_key",
             if_assign_ids: bool=False,
             meta: dict = {"ID": "string", "SMILES": "string", 
-                        "db_id": "string", "nostereo_SMILES": "string"},
+                        "db_id": "string", "nostereo_SMILES": "string", "inch_key": "string"},
+            drop_dedup_col=True
             ) -> int:
 
     hac_folders = Path(hac_folders)
@@ -167,7 +116,7 @@ def deduplicator(
         .drop_duplicates(subset=drop)
     )
 
-    # ── IDs needed: materialise first, reread for stable partitions ──────────
+    # IDs needed: materialise first, reread for stable partitions
     if if_assign_ids:
         tmp_path = out_path / f"HAC_{hac}_tmp"
         ddf.to_parquet(tmp_path, write_index=False, compute=True, engine="pyarrow")
@@ -178,16 +127,18 @@ def deduplicator(
         count = int(sum(partition_lengths))
 
         if count == 0:
-            shutil.rmtree(tmp_path)
             return 0
 
         partition_offsets = np.insert(np.cumsum(partition_lengths[:-1]), 0, 0)
         ddf = assign_ids(ddf, partition_offsets, current_offset, meta)
+        
     else:
         count = int(sum(ddf.map_partitions(len).compute()))
         if count == 0:
             return 0
-
+        
+    if drop_dedup_col and drop in ddf.columns:
+        ddf = ddf.drop(columns=[drop])
     # ── Write final output ───────────────────────────────────────────────────
     n = max(1, int(count / repartition_size))
     ddf.repartition(npartitions=n).to_parquet(

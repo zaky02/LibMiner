@@ -13,7 +13,7 @@ import json
 import re
 from functools import partial
 from rdkit.Chem.MolStandardize import rdMolStandardize
-from chembl_structure_pipeline import exclude_flag
+import numpy as np
 from chembl_structure_pipeline.standardizer import normalize_mol, update_mol_valences, remove_hs_from_mol, kekulize_mol, get_parent_mol, uncharge_mol, flatten_tartrate_mol, cleanup_drawing_mol, remove_sgroups_from_mol
 
 def parse_args():
@@ -394,7 +394,7 @@ def normalize_smiles(smi: str,
     
     try:
         with dm.without_rdkit_log():
-            mol = dm.to_mol(smi, ordered=True)
+            mol = Chem.MolFromSmiles(smi)
             if mol is None:
                 return None, None
             
@@ -523,7 +523,7 @@ def write_db_by_hac(db_id: str, pattern: list[str], output_folder: Path,
     "db_id": "string",
     "HAC": "int64",
     "nostereo_SMILES": "string",
-    "inchi_key": "string"
+    "inch_key": "string"
     }
     
     group_id = db_id
@@ -538,7 +538,7 @@ def write_db_by_hac(db_id: str, pattern: list[str], output_folder: Path,
         print(f"⚠️ Skipping unsupported file type: {pattern}")
         raise NotImplementedError("File not supported")
         
-    ddf = ddf.dropna(subset=["SMILES"]).drop_duplicates(subset=use_cols[0])
+    ddf = ddf.dropna(subset=["SMILES"])
 
     # Normalize SMILES
     normalize = partial(normalize_smiles, checks=(group_id not in commercial))
@@ -565,6 +565,7 @@ def write_db_by_hac(db_id: str, pattern: list[str], output_folder: Path,
         engine="pyarrow", # it seems to be faster apparently
         compression="zstd",
         compression_level=6,
+        use_dictionary=["db_id"]
     )
 
     del ddf
