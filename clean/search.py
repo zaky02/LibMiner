@@ -434,7 +434,7 @@ class SmilesRetriever:
             parquet_paths[query] = [f"{self.database_path}/HAC_{hac[0]}/HAC{hac[0]}_{hac[1]:02d}.parquet" for hac in hacs]
         return parquet_paths
 
-def batch_retrieve(
+    def batch_retrieve(
         self,
         search_result: dict[str, list[tuple[int, int]]], 
         parquet_paths: dict[str, list[str]],
