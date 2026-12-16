@@ -433,7 +433,18 @@ class SmilesRetriever:
             hacs = filter(self._filter_hacs, hacs)
             parquet_paths[query] = [f"{self.database_path}/HAC_{hac[0]}/HAC{hac[0]}_{hac[1]:02d}.parquet" for hac in hacs]
         return parquet_paths
-
+    
+    def retrieve_smiles(self,
+        db_con: duckdb.DuckDBPyConnection,
+        indices: list[int],
+        parquet_path: list[str],
+        ) -> pd.DataFrame:
+        """ 
+        Retrieve the SMILES from the databases and convert them into Dataframes
+        """
+        res = db_con.execute("SELECT nostereo_SMILES, num_ID FROM read_parquet($path) WHERE num_ID IN $indices;", {"path": parquet_path, "indices": indices}).df()
+        return res
+    
     def batch_retrieve(
         self,
         search_result: dict[str, list[tuple[int, int]]], 
