@@ -6,7 +6,7 @@ For the second time you have to change the following options:
 - --use_cols nostereo_SMILES
 - --drop_cols nostereo_SMILES
 - --assign_ids (to set it to true)
-- --meta '{"nostereo_SMILES": "string", "num_ID": "int64"}'
+- --meta '{"nostereo_SMILES": "string", "num_ID": "int64", "db_id": "string"}'
 - --input_path to the output_path of the first deduplication, if default would be 'Molecular_database/deduplicate_canonical'
 - --output_path to a different folder, for example 'Molecular_database/deduplicate_nostereo'
 - --drop_dedup_col (to not drop the no_stereo_column)

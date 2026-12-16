@@ -37,6 +37,11 @@ def parse_args():
                         help='JSON file mapping db_id -> file glob pattern(s)')
     parser.add_argument('--max_rows_per_file', type=int, default=1_000_000,
                         help='Max molecules per output Parquet file before rolling to a new file')
+    parser.add_argument('--compression', type=str, default='zstd',
+                        choices=['none', 'snappy', 'gzip', 'brotli', 'lz4', 'zstd'],
+                        help='Parquet compression codec (default: zstd)')
+    parser.add_argument('--compression_level', type=int, default=6,
+                        help='Parquet compression level (ignored if codec does not support levels, e.g. snappy/none)')
     parser.add_argument('-w', '--workers', type=int,
                         default=int(os.environ.get('SLURM_CPUS_PER_TASK', os.cpu_count() or 8)),
                         help='Number of CPU worker processes per node')
@@ -428,15 +433,32 @@ def _build_output_schema(extra_cols: list[str]) -> pa.Schema:
     return pa.schema(fields)
 
 
+LEVEL_SUPPORTED_CODECS = {"gzip", "brotli", "zstd"}
+
+
+LEVEL_SUPPORTED_CODECS = {"gzip", "brotli", "zstd"}
+
+
 class RollingHACWriter:
     """
     Holds one open `.tmp` Parquet file per HAC inside `<output_root>/HAC_<N>/`
     until `_commit_progress()` closes and atomically renames all of them to `.parquet`.
     """
-    def __init__(self, output_root: Path, worker_tag: str, schema: pa.Schema):
+    def __init__(
+        self,
+        output_root: Path,
+        worker_tag: str,
+        schema: pa.Schema,
+        compression: str = "zstd",
+        compression_level: int | None = 6,
+    ):
         self.output_root = output_root
         self.worker_tag = worker_tag
         self.schema = schema
+        self.compression = compression
+        self.compression_level = (
+            compression_level if compression.lower() in LEVEL_SUPPORTED_CODECS else None
+        )
         self.writers: dict[int, pq.ParquetWriter] = {}
         self.tmp_paths: dict[int, Path] = {}
         self.final_paths: dict[int, Path] = {}
@@ -464,8 +486,8 @@ class RollingHACWriter:
         self.writers[hac] = pq.ParquetWriter(
             tmp_path,
             self.schema,
-            compression="zstd",
-            compression_level=3,
+            compression=self.compression,
+            compression_level=self.compression_level,
             use_dictionary=["db_id"],
         )
         self.tmp_paths[hac] = tmp_path
@@ -501,6 +523,8 @@ def _process_worker_chunk(
     batch_size: int,
     max_rows_per_file: int,
     ckpt_path: Path,
+    compression: str = "zstd",
+    compression_level: int | None = 6,
     flush_threshold: int = 250_000,
 ) -> int:
     """
@@ -519,7 +543,13 @@ def _process_worker_chunk(
     all_out_cols = [*extra_cols, "SMILES", "db_id", "nostereo_SMILES", "inch_key"]
 
     buckets = defaultdict(lambda: {c: [] for c in all_out_cols})
-    rolling_writer = RollingHACWriter(output_root, worker_tag, schema)
+    rolling_writer = RollingHACWriter(
+        output_root,
+        worker_tag,
+        schema,
+        compression=compression,
+        compression_level=compression_level,
+    )
     buffered_rows = 0
     rows_since_commit = 0
     total_valid = 0
@@ -595,6 +625,8 @@ def write_db_by_hac(
     use_cols: tuple[str] = ("ID", "SMILES"),
     commercial=("001", "002", "003", "006", "011", "014"),
     max_rows_per_file: int = 1_000_000,
+    compression: str = "zstd",
+    compression_level: int | None = 6,
     max_workers: int = 8,
     task_id: int = 0,
     num_tasks: int = 1,
@@ -657,6 +689,8 @@ def write_db_by_hac(
                 blocksize,
                 max_rows_per_file,
                 ckpt_dir / f"checkpoint_task_{task_id:04d}_w{idx:02d}.txt",
+                compression,
+                compression_level,
             )
             for idx, chunk in enumerate(worker_chunks)
         ]
@@ -664,7 +698,7 @@ def write_db_by_hac(
             total_written += fut.result()
 
     print(f"[Task {task_id}/{num_tasks}] DB {db_id} batch done ({total_written:,} molecules written).")
-
+    
 
 def main():
     args = parse_args()
@@ -687,6 +721,8 @@ def main():
             blocksize=args.blocksize,
             use_cols=tuple(args.use_cols),
             max_rows_per_file=args.max_rows_per_file,
+            compression=args.compression,
+            compression_level=args.compression_level,
             max_workers=args.workers,
             task_id=args.task_id,
             num_tasks=args.num_tasks,
