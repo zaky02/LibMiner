@@ -246,12 +246,10 @@ CATION_PATT = Chem.MolFromSmarts('[N+,n+;!H0;!$([#7+]~[O-])]')
 
 
 def neutralize_protonation(mol, return_mol=True, remove_H=False, neutralize_amines=False):
-    if mol is None:
-        return None
     if remove_H:
         mol = remove_hs_from_mol(mol)
+        
     rwmol = Chem.RWMol(mol)
-
     anion_idxs = {m[0] for m in rwmol.GetSubstructMatches(ANION_PATT)}
     cation_idxs = (
         {m[0] for m in rwmol.GetSubstructMatches(CATION_PATT)}
@@ -273,7 +271,7 @@ def neutralize_protonation(mol, return_mol=True, remove_H=False, neutralize_amin
     return out if return_mol else Chem.MolToSmiles(out)
 
 
-METAL_DISCONNECTOR = rdMolStandardize.MetalDisconnector()
+#METAL_DISCONNECTOR = rdMolStandardize.MetalDisconnector()
 TAUTOMER_PARAMS = rdMolStandardize.CleanupParameters()
 TAUTOMER_PARAMS.maxTautomers = 500
 TAUTOMER_PARAMS.maxTransforms = 500
@@ -282,17 +280,16 @@ LARGEST_FRAGMENT = rdMolStandardize.LargestFragmentChooser()
 
 
 def standardize_mol(m):
-    m = METAL_DISCONNECTOR.Disconnect(m)
+    #m = METAL_DISCONNECTOR.Disconnect(m)
     if len(Chem.GetMolFrags(m)) > 1:
         m, _ = get_fragment_parent_mol(m, neutralize=True, check_exclusion=False)
         m = LARGEST_FRAGMENT.choose(m)
-    else:
-        m = uncharge_mol(m)
-    m = remove_hs_from_mol(m)
     m = update_mol_valences(m)
     m = remove_sgroups_from_mol(m)
     m = kekulize_mol(m)
+    m = remove_hs_from_mol(m)
     m = normalize_mol(m)
+    m = uncharge_mol(m)
     m = flatten_tartrate_mol(m)
     m = cleanup_drawing_mol(m)
     m = neutralize_protonation(m, neutralize_amines=True)
@@ -433,11 +430,11 @@ def _build_output_schema(extra_cols: list[str]) -> pa.Schema:
 
 class RollingHACWriter:
     """
-    Holds one open `.tmp` Parquet file per HAC until `_commit_progress()` closes
-    and atomically renames all of them to `.parquet`.
+    Holds one open `.tmp` Parquet file per HAC inside `<output_root>/HAC_<N>/`
+    until `_commit_progress()` closes and atomically renames all of them to `.parquet`.
     """
-    def __init__(self, output_base: Path, worker_tag: str, schema: pa.Schema):
-        self.output_base = output_base
+    def __init__(self, output_root: Path, worker_tag: str, schema: pa.Schema):
+        self.output_root = output_root
         self.worker_tag = worker_tag
         self.schema = schema
         self.writers: dict[int, pq.ParquetWriter] = {}
@@ -446,8 +443,9 @@ class RollingHACWriter:
         self.part_nums: dict[int, int] = self._discover_next_part_nums()
 
     def _discover_next_part_nums(self) -> dict[int, int]:
+        """On restart, resume from the next part index so existing files are never overwritten."""
         next_parts = defaultdict(int)
-        for existing in self.output_base.glob(f"HAC_*/{self.worker_tag}_part*.parquet"):
+        for existing in self.output_root.glob(f"HAC_*/{self.worker_tag}_part*.parquet"):
             try:
                 hac = int(existing.parent.name.split("_")[1])
                 part_str = existing.stem.split("_part")[1]
@@ -457,7 +455,7 @@ class RollingHACWriter:
         return next_parts
 
     def _open_new_part(self, hac: int):
-        hac_dir = self.output_base / f"HAC_{hac}"
+        hac_dir = self.output_root / f"HAC_{hac}"
         hac_dir.mkdir(parents=True, exist_ok=True)
         part_idx = self.part_nums[hac]
         final_path = hac_dir / f"{self.worker_tag}_part{part_idx:04d}.parquet"
@@ -492,10 +490,11 @@ class RollingHACWriter:
 
 
 def _process_worker_chunk(
+    db_id: str,
     task_id: int,
     worker_idx: int,
     units: list[tuple[int, Path, int | None]],
-    output_base: Path,
+    output_root: Path,
     group_id: str,
     run_checks: bool,
     use_cols: list[str],
@@ -504,12 +503,15 @@ def _process_worker_chunk(
     ckpt_path: Path,
     flush_threshold: int = 250_000,
 ) -> int:
-    worker_tag = f"task{task_id:04d}_w{worker_idx:02d}"
-
-    # Ensure flush_threshold never exceeds max_rows_per_file
+    """
+    Process a worker's assigned units, writing directly into `<output_root>/HAC_<N>/`
+    with filenames prefixed by `{db_id}_task{task_id:04d}_w{worker_idx:02d}_part{XXXX}.parquet`.
+    """
+    worker_tag = f"{db_id}_task{task_id:04d}_w{worker_idx:02d}"
     effective_flush = min(flush_threshold, max_rows_per_file)
 
-    for stale_tmp in output_base.glob(f"HAC_*/{worker_tag}_part*.parquet.tmp"):
+    # Clean up any uncommitted .tmp files left behind by a prior crash/timeout
+    for stale_tmp in output_root.glob(f"HAC_*/{worker_tag}_part*.parquet.tmp"):
         stale_tmp.unlink()
 
     smi_col, extra_cols = _resolve_cols(use_cols)
@@ -517,7 +519,7 @@ def _process_worker_chunk(
     all_out_cols = [*extra_cols, "SMILES", "db_id", "nostereo_SMILES", "inch_key"]
 
     buckets = defaultdict(lambda: {c: [] for c in all_out_cols})
-    rolling_writer = RollingHACWriter(output_base, worker_tag, schema)
+    rolling_writer = RollingHACWriter(output_root, worker_tag, schema)
     buffered_rows = 0
     rows_since_commit = 0
     total_valid = 0
@@ -572,8 +574,6 @@ def _process_worker_chunk(
 
             pending_ckpts.append(f"DONE | {file_path} | {rg_label}")
 
-            # Close all open HAC files and checkpoint as soon as total rows across
-            # all HACs in this cycle hits `max_rows_per_file` (e.g. 20,000 or 1,000,000)
             if rows_since_commit >= max_rows_per_file:
                 _commit_progress()
 
@@ -603,15 +603,17 @@ def write_db_by_hac(
         print(f"[Task {task_id}/{num_tasks}] ⚠️ No valid files for DB {db_id}, skipping.")
         return
 
-    output_base = Path(output_folder) / db_id
-    output_base.mkdir(parents=True, exist_ok=True)
+    output_root = Path(output_folder)
+    output_root.mkdir(parents=True, exist_ok=True)
 
-    # Load all checkpoint files for this db_id (across all tasks and workers)
+    # Keep checkpoints isolated per db_id outside the HAC_* data folders
+    ckpt_dir = output_root / "_checkpoints" / db_id
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
     completed_units = set()
-    for ckpt_file in output_base.glob("checkpoint_task_*.txt"):
+    for ckpt_file in ckpt_dir.glob("checkpoint_task_*.txt"):
         completed_units.update(ckpt_file.read_text(encoding="utf-8").splitlines())
 
-    # Build deterministic work units and filter out already-completed ones
     all_units = build_work_units(files)
     remaining_units = [
         (f_idx, f_path, rg_idx)
@@ -623,7 +625,6 @@ def write_db_by_hac(
         print(f"[Task {task_id}/{num_tasks}] DB {db_id} already 100% completed ({len(all_units)} units).")
         return
 
-    # Slice remaining work evenly across the active HPC array tasks
     my_units = remaining_units[task_id::num_tasks]
     if not my_units:
         print(f"[Task {task_id}/{num_tasks}] No remaining units assigned for DB {db_id}.")
@@ -632,7 +633,6 @@ def write_db_by_hac(
     group_id = db_id.split("_")[0] if "_" in db_id else db_id
     run_checks = group_id not in commercial
 
-    # Distribute this node's units across its local CPU workers
     n_workers = min(max_workers, len(my_units))
     worker_chunks = [my_units[i::n_workers] for i in range(n_workers)]
     total_written = 0
@@ -646,16 +646,17 @@ def write_db_by_hac(
         futures = [
             pool.submit(
                 _process_worker_chunk,
+                db_id,
                 task_id,
                 idx,
                 chunk,
-                output_base,
+                output_root,
                 group_id,
                 run_checks,
                 list(use_cols),
                 blocksize,
                 max_rows_per_file,
-                output_base / f"checkpoint_task_{task_id:04d}_w{idx:02d}.txt",
+                ckpt_dir / f"checkpoint_task_{task_id:04d}_w{idx:02d}.txt",
             )
             for idx, chunk in enumerate(worker_chunks)
         ]
