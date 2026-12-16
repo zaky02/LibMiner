@@ -434,32 +434,19 @@ class SmilesRetriever:
             parquet_paths[query] = [f"{self.database_path}/HAC_{hac[0]}/HAC{hac[0]}_{hac[1]:02d}.parquet" for hac in hacs]
         return parquet_paths
 
-    def retrieve_smiles(self,
-        db_con: duckdb.DuckDBPyConnection,
-        indices: list[int],
-        parquet_path: list[str],
-        ) -> pd.DataFrame:
-        """ 
-        Retrieve the SMILES from the databases and convert them into Dataframes
-        """
-        res = db_con.execute("SELECT nostereo_SMILES, num_ID FROM read_parquet($path) WHERE num_ID IN $indices;", {"path": parquet_path, "indices": indices}).df()
-        return res
-
-    def batch_retrieve(
+def batch_retrieve(
         self,
         search_result: dict[str, list[tuple[int, int]]], 
         parquet_paths: dict[str, list[str]],
-        search_type: str ="similarity"
-        ) -> dict[str, pd.DataFrame]:
-        
-        #extract the index from the FPSIM2 results and generate the combined path and indices
+        search_type: str = "similarity",
+    ) -> tuple[dict[str, pd.DataFrame], int]:
         """
         Batch retrieve SMILES from the database using the results of FPSIM2 search and the parquet file paths
         """
         if search_type == "similarity":
-            index = set([mol_id[0] for ind in search_result.values() for mol_id in ind])
+            index = set(mol_id[0] for ind in search_result.values() for mol_id in ind)
         else:
-            index = set([mol_id for ind in search_result.values() for mol_id in ind])
+            index = set(mol_id for ind in search_result.values() for mol_id in ind)
             
         num_searched_indices = len(index)
         parquet = set()
@@ -467,32 +454,32 @@ class SmilesRetriever:
             parquet.update(i)
              
         result = {}
-        # connect to database and search using the combined indices and parquet files
+        if not index or not parquet:
+            return result, num_searched_indices
+
         db_con = duckdb.connect()
         db_con.execute(f"PRAGMA threads={os.environ.get('SLURM_CPUS_PER_TASK', os.cpu_count())}")
            
         res = self.retrieve_smiles(db_con, sorted(index), list(parquet))
+        db_con.close()
         
-        for query, index in search_result.items():
-            if not index: continue
+        for query, hits in search_result.items():
+            if not hits:
+                continue
             
             if search_type == "substructure":
-                dat = res[res["num_ID"].isin(index)]
-                result[query] = dat
-                
+                dat = res[res["num_ID"].isin(hits)].reset_index(drop=True)
             else:
-                index = pd.DataFrame(index)
-                index.columns = ["mol_id", "Tanimoto"]
-                index["mol_id"] = index["mol_id"].astype(int)
-                index.set_index("mol_id", inplace=True)
-                dat = res[res["num_ID"].isin(index.index)]
-                coeff = index.loc[dat["num_ID"]]
-                dat["Tanimoto"] = coeff["Tanimoto"].values
-                dat["num_ID"] = coeff.index
+                hit_df = pd.DataFrame(hits, columns=["mol_id", "Tanimoto"])
+                hit_df["mol_id"] = hit_df["mol_id"].astype(int)
+                hit_df = hit_df.set_index("mol_id")
+
+                dat = res[res["num_ID"].isin(hit_df.index)].copy()
+                dat["Tanimoto"] = hit_df.loc[dat["num_ID"], "Tanimoto"].to_numpy()
+                dat = dat.sort_values("Tanimoto", ascending=False).reset_index(drop=True)
                 
             result[query] = dat
             
-        db_con.close()
         return result, num_searched_indices
     
     def run(self, 
@@ -508,7 +495,6 @@ class SmilesRetriever:
         return smiles, num_searched_indices
 
 
-@dataclass
 @dataclass
 class IsomerRetriever:
     """Retrieve isomers from the deduplicated database and optionally filter by commercial availability."""
@@ -801,7 +787,7 @@ def read_search_results(top_k: None | int = None,
 
 
 def get_max(database_path, outpath, column="num_ID"):
-    """Get teh max num_ID per file so the search is targeted"""
+    """Get the max num_ID per file so the search is targeted"""
     files = sorted(Path(database_path).glob("HAC_*/*.parquet"), 
                    key=lambda x: (int(x.parent.stem.split("_")[-1]), int(x.stem.split("_")[-1])))
 
